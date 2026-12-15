@@ -697,7 +697,6 @@ class ModBot(discord.Client):
     async def _demarrer_serveur_web(self):
         app = web.Application()
         app.router.add_get("/", self._page_html)
-        app.router.add_head("/", self._page_html)
         app.router.add_get("/health", self._page_html)
         runner = web.AppRunner(app)
         await runner.setup()
