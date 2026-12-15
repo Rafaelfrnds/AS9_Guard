@@ -1,11 +1,13 @@
 """
-AS9_Guard — Bot de modération ASSISTÉE par boutons + analyse IA (gpt-oss-120b).
+AS9_Guard — Bot de modération ASSISTÉE par boutons + analyse IA (gpt-oss-120b)
++ mini serveur HTTP/HTML pour Render Web Service / UptimeRobot.
 Aucune sanction automatique : le bot détecte, alerte le staff, et c'est le
 propriétaire ou un membre de la liste blanche qui décide en cliquant.
 """
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 import aiohttp
+from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -31,6 +34,11 @@ BOT_NAME = "AS9_Guard"
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 _alert_channel_raw = os.getenv("ALERT_CHANNEL_ID", "").strip()
 ALERT_CHANNEL_ID = int(_alert_channel_raw) if _alert_channel_raw.isdigit() else 0
+
+# --- Réglages serveur HTTP / HTML (Render Web Service) ---
+WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0").strip()
+_web_port_raw = os.getenv("PORT", "10000").strip()
+WEB_PORT = int(_web_port_raw) if _web_port_raw.isdigit() else 10000
 
 # --- Réglages API GPT-OSS 120B (compatible OpenAI Chat Completions) ---
 AI_ENABLED = os.getenv("AI_ENABLED", "true").lower() in ("1", "true", "yes", "on")
@@ -675,7 +683,7 @@ async def wl_voir(interaction: discord.Interaction):
 
 
 # ===========================================================================
-# 6) LE BOT
+# 6) LE BOT + SERVEUR HTML POUR RENDER / UPTIMEROBOT
 # ===========================================================================
 class ModBot(discord.Client):
     def __init__(self, **kwargs):
@@ -684,13 +692,86 @@ class ModBot(discord.Client):
         self.tree.add_command(liste_blanche)
         self.http_session: Optional[aiohttp.ClientSession] = None
         self._dernier_appel_ia: dict[int, float] = {}
+        self._web_runner: Optional[web.AppRunner] = None
+
+    async def _demarrer_serveur_web(self):
+        app = web.Application()
+        app.router.add_get("/", self._page_html)
+        app.router.add_head("/", self._page_html)
+        app.router.add_get("/health", self._page_html)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, WEB_HOST, WEB_PORT)
+        await site.start()
+        self._web_runner = runner
+        log.info("Serveur HTML actif sur http://%s:%s", WEB_HOST, WEB_PORT)
+
+    async def _page_html(self, request: web.Request) -> web.Response:
+        pret = self.is_ready() and self.user is not None
+        etat = "ONLINE" if pret else "STARTING"
+        tag = html.escape(str(self.user)) if self.user else "Connexion Discord..."
+        nb_serveurs = len(self.guilds)
+        corps = f"""<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{html.escape(BOT_NAME)} — Statut</title>
+  <style>
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #0b0f17;
+      color: #f3f4f6;
+      font-family: system-ui, -apple-system, sans-serif;
+    }}
+    .carte {{
+      background: #131a26;
+      border: 1px solid #243044;
+      border-radius: 14px;
+      padding: 28px 32px;
+      max-width: 420px;
+      width: 90%;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, .4);
+    }}
+    .badge {{
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: {"#064e3b" if pret else "#78350f"};
+      color: {"#6ee7b7" if pret else "#fcd34d"};
+      margin-bottom: 12px;
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; }}
+    p {{ margin: 6px 0; color: #9ca3af; font-size: 14px; }}
+    code {{ color: #e5e7eb; }}
+  </style>
+</head>
+<body>
+  <div class="carte">
+    <div class="badge">{etat}</div>
+    <h1>🛡️ {html.escape(BOT_NAME)}</h1>
+    <p>Bot : <code>{tag}</code></p>
+    <p>Serveurs : <code>{nb_serveurs}</code></p>
+    <p>Modération assistée par boutons + IA active.</p>
+  </div>
+</body>
+</html>"""
+        return web.Response(text=corps, content_type="text/html", charset="utf-8")
 
     async def setup_hook(self):
         self.http_session = aiohttp.ClientSession()
         self.add_dynamic_items(ModButton)
         self.verifier_tempbans.start()
+        await self._demarrer_serveur_web()
 
     async def close(self):
+        if self._web_runner:
+            await self._web_runner.cleanup()
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
         await super().close()
